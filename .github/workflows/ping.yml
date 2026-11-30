@@ -2,7 +2,7 @@ name: Ping Scheduler
 
 on:
   schedule:
-    # every 6 hours UTC
+    # Every 6 hours UTC. Free Hugging Face Spaces sleep after 48 hours without a visit.
     - cron: "0 */6 * * *"
   workflow_dispatch: {}
 
@@ -10,39 +10,73 @@ concurrency:
   group: ping-scheduler
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: transformer-demo
-            url: https://bitwise42-transformer-demo.hf.space/
+            url: https://h3nock-transformer-demo.hf.space/
             delay_seconds: 0
           - name: scriptify-api
-            url: https://bitwise42-scriptify-api.hf.space/health
+            url: https://h3nock-scriptify-api.hf.space/health
             delay_seconds: 180
     steps:
       - name: Show target
-        run: echo "Pinging ${{ matrix.url }} after ${{ matrix.delay_seconds }}s delay"
+        run: echo "Pinging $URL after ${DELAY}s delay"
+        env:
+          URL: ${{ matrix.url }}
+          DELAY: ${{ matrix.delay_seconds }}
 
       - name: Optional delay
-        run: sleep "${{ matrix.delay_seconds }}"
+        run: sleep "$DELAY"
+        env:
+          DELAY: ${{ matrix.delay_seconds }}
 
       - name: Ping with retries
+        env:
+          URL: ${{ matrix.url }}
         run: |
-          set -e
-          URL=${{ matrix.url }}
-          for i in 1 2 3; do
-            echo "Attempt $i on $URL..."
-            code=$(curl -sSL -m 60 -o /dev/null -w "%{http_code}" "$URL" || true)
-            echo "HTTP $code"
-            if [ -n "$code" ] && [ "$code" -ge 200 ] && [ "$code" -lt 500 ]; then
+          # Only a 2xx means the Space answered. A sleeping Space can take a
+          # minute to wake, so each attempt waits up to 2 minutes.
+          for i in 1 2 3 4 5; do
+            code=$(curl -sSL -m 120 -o /dev/null -w "%{http_code}" "$URL" || true)
+            echo "Attempt $i: HTTP ${code:-none}"
+            if [ "${code:-0}" -ge 200 ] && [ "${code:-0}" -lt 300 ]; then
               echo "Success"
               exit 0
             fi
-            sleep $((30 + 15 * i))
+            sleep $((30 * i))
           done
-          echo "Failed to reach $URL after 3 tries"
+          echo "::error::$URL did not return 2xx after 5 attempts"
           exit 1
+
+  keep-active:
+    # GitHub disables scheduled workflows in public repositories after 60 days
+    # without repository activity. When the last commit is 45 or more days old,
+    # push an empty commit so this schedule keeps running.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Commit if the repository has been quiet for 45 days
+        run: |
+          age_days=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+          echo "Last commit was $age_days days ago"
+          if [ "$age_days" -lt 45 ]; then
+            echo "Recent enough; nothing to do"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "chore: keep scheduled workflow active"
+          git push
